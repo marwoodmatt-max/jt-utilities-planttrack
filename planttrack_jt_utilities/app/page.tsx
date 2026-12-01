@@ -1234,7 +1234,7 @@ function Dashboard({supabase,isAdmin,role}:{supabase:SupabaseClient;isAdmin:bool
         {page==="Workshop job cards"&&<>{workshopDashboardOnly&&<div className="notice"><strong>Current workshop job cards</strong> — open and awaiting sign-off only. Completed and historical jobs are excluded. <button type="button" className="secondary" onClick={()=>setWorkshopDashboardOnly(false)}>Show all workshop jobs</button></div>}<WorkshopJobs key={workshopDashboardOnly?"current":"all"} supabase={supabase} activeOnly={workshopDashboardOnly}/><div id="workshop-pmi-signoff" className="workshop-office-pmi"><PmiDashboard supabase={supabase} showOverview={false} showSignoff onOpenCalendar={()=>setPage("Calander")}/></div></>}
         {page==="Calander"&&<Calendar supabase={supabase}/>}
         {page==="MOT Tracker"&&<MotChecker supabase={supabase}/>}
-        {page==="Plant checks"&&(isOperator||isAdmin)&&<DailyPlantInspections supabase={supabase}/>}
+        {page==="Plant checks"&&(isOperator||isAdmin)&&<DailyPlantInspections supabase={supabase} isAdmin={isAdmin}/>}
         {page==="LOLER & certificates"&&<LolerManager supabase={supabase} isAdmin={isAdmin}/> }
         {page==="Maintenance history"&&<WorkshopJobs supabase={supabase}/>}
         {page==="Users & sign-offs"&&<UsersPanel supabase={supabase} isAdmin={isAdmin}/>}
