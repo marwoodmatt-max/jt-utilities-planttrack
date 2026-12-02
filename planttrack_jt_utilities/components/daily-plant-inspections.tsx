@@ -167,25 +167,54 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     setDefectPhotos(old=>({...old,[key]:file}));
   }
 
-  async function generateEvidenceReport(row:{asset_id:string|null;hired_plant_name:string|null;submitted_at:string;meter_reading:number|null;result:string;answers:Record<string,unknown>;comments:string|null}){
+  // Convert large iPhone/Android camera photographs to upload-friendly JPEGs.
+  // If a browser cannot decode an image, retain the original rather than losing evidence.
+  async function prepareInspectionPhoto(file:File):Promise<Blob>{
+    if(file.size<=850*1024&&file.type!=="image/webp")return file;
+    try{
+      const bitmap=await createImageBitmap(file);
+      const scale=Math.min(1,1920/Math.max(bitmap.width,bitmap.height));
+      const canvas=document.createElement("canvas");
+      canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+      canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+      const context=canvas.getContext("2d");
+      if(!context){bitmap.close();return file;}
+      context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+      bitmap.close();
+      const jpeg:Blob=await new Promise((resolve,reject)=>canvas.toBlob(
+        blob=>blob?resolve(blob):reject(new Error("Image processing failed")),
+        "image/jpeg",0.82
+      ));
+      return jpeg.size<file.size?jpeg:file;
+    }catch{return file;}
+  }
+
+  async function generateEvidenceReport(row:{asset_id:string|null;hired_plant_name:string|null;submitted_at:string;meter_reading:number|null;result:string;answers:Record<string,unknown>;comments:string|null},localPhotos?:Map<string,Blob>){
     const asset=row.asset_id?assetMap.get(row.asset_id):undefined;
     const evidence=(row.answers?._photo_evidence as unknown as Evidence[]|undefined)||[];
-    const attachments:{prompt:string;bytes:Uint8Array;mimeType:string}[]=[];
-    for(const entry of evidence){
-      const {data,error}=await supabase.storage.from("plant-inspection-photos").download(entry.path);
-      if(error||!data)throw new Error("Photo evidence unavailable: "+(error?.message||entry.prompt));
-      const mime=data.type||"image/jpeg";
+    const attachments=await Promise.all(evidence.map(async entry=>{
+      const local=localPhotos?.get(entry.path);
+      let photo:Blob;
+      if(local)photo=local;
+      else{
+        const {data,error}=await supabase.storage.from("plant-inspection-photos").download(entry.path);
+        if(error||!data)throw new Error("Photo evidence unavailable: "+(error?.message||entry.prompt));
+        photo=data;
+      }
+      const mime=photo.type||"image/jpeg";
       let bytes:Uint8Array;
       if(mime==="image/webp"){
-        const bitmap=await createImageBitmap(data);
+        const bitmap=await createImageBitmap(photo);
         const canvas=document.createElement("canvas");canvas.width=bitmap.width;canvas.height=bitmap.height;
-        const ctx=canvas.getContext("2d");if(!ctx)throw new Error("Cannot process WebP photo");
+        const ctx=canvas.getContext("2d");if(!ctx){bitmap.close();throw new Error("Cannot process WebP photo");}
         ctx.drawImage(bitmap,0,0);bitmap.close();
-        const jpeg:Blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error("Cannot convert camera photo")),"image/jpeg",0.84));
+        const jpeg:Blob=await new Promise((resolve,reject)=>canvas.toBlob(
+          b=>b?resolve(b):reject(new Error("Cannot convert camera photo")),"image/jpeg",0.84
+        ));
         bytes=new Uint8Array(await jpeg.arrayBuffer());
-      }else bytes=new Uint8Array(await data.arrayBuffer());
-      attachments.push({prompt:entry.prompt,bytes,mimeType:mime==="image/png"?"image/png":"image/jpeg"});
-    }
+      }else bytes=new Uint8Array(await photo.arrayBuffer());
+      return {prompt:entry.prompt,bytes,mimeType:mime==="image/png"?"image/png":"image/jpeg"};
+    }));
     return generateDailyInspectionPdf({
       assetName:asset?[asset.asset_code,asset.description,asset.serial_number].filter(Boolean).join(" - "):row.hired_plant_name||"Hired plant",
       operator:String(row.answers?._operator||"Operator"),
@@ -235,28 +264,44 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     if(userError||!data.user){setError("Session expired. Please sign in again.");setSaving(false);return;}
     const inspectionId=crypto.randomUUID();
     const evidence:Evidence[]=[];
-    for(let i=0;i<randomPhotoQuestions.length;i++){
-      const prompt=randomPhotoQuestions[i],file=photos[prompt];
-      const ext=file.type==="image/png"?"png":file.type==="image/webp"?"webp":"jpg";
-      const path=data.user.id+"/"+inspectionId+"/"+(i+1)+"."+ext;
-      const {error:photoError}=await supabase.storage.from("plant-inspection-photos").upload(path,file,{upsert:false,contentType:file.type});
-      if(photoError){if(evidence.length)await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));setError("Mandatory photos could not be saved: "+photoError.message);setSaving(false);return;}
-      evidence.push({prompt,path});
+    const photoSources=[
+      ...randomPhotoQuestions.map((prompt,i)=>({prompt,file:photos[prompt],filename:String(i+1)})),
+      ...defects.flatMap((key,i)=>defectPhotos[key]?[{prompt:"Defect: "+key,file:defectPhotos[key],filename:"defect-"+(i+1)}]:[])
+    ];
+    // Resize mobile camera images before upload, without reducing the three required
+    // photographic views. Upload up to three at once instead of serial requests.
+    let prepared:{prompt:string;path:string;file:Blob}[];
+    try{
+      prepared=await Promise.all(photoSources.map(async source=>{
+        const compressed=await prepareInspectionPhoto(source.file);
+        const ext=compressed.type==="image/png"?"png":compressed.type==="image/webp"?"webp":"jpg";
+        return {prompt:source.prompt,path:data.user!.id+"/"+inspectionId+"/"+source.filename+"."+ext,file:compressed};
+      }));
+    }catch(err){
+      setError("Could not prepare inspection photographs: "+(err instanceof Error?err.message:String(err)));
+      setSaving(false);return;
     }
-    for(const [i,key] of defects.entries()){
-      const file=defectPhotos[key];
-      if(!file)continue;
-      const ext=file.type==="image/png"?"png":file.type==="image/webp"?"webp":"jpg";
-      const path=data.user.id+"/"+inspectionId+"/defect-"+(i+1)+"."+ext;
-      const {error:photoError}=await supabase.storage.from("plant-inspection-photos")
-        .upload(path,file,{upsert:false,contentType:file.type});
-      if(photoError){
-        await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));
-        setError("Defect photo could not be saved: "+photoError.message);
-        setSaving(false);return;
+    const uploadedPaths:string[]=[];
+    const failures:string[]=[];
+    for(let offset=0;offset<prepared.length;offset+=3){
+      const batch=prepared.slice(offset,offset+3);
+      const results=await Promise.all(batch.map(async item=>{
+        const {error}=await supabase.storage.from("plant-inspection-photos")
+          .upload(item.path,item.file,{upsert:false,contentType:item.file.type});
+        return {item,error};
+      }));
+      for(const result of results){
+        if(result.error)failures.push(result.item.prompt+": "+result.error.message);
+        else uploadedPaths.push(result.item.path);
       }
-      evidence.push({prompt:"Defect: "+key,path});
+      if(failures.length)break;
     }
+    if(failures.length){
+      if(uploadedPaths.length)await supabase.storage.from("plant-inspection-photos").remove(uploadedPaths);
+      setError("Inspection photographs could not upload: "+failures.join("; ")+". Check your connection and try again.");
+      setSaving(false);return;
+    }
+    evidence.push(...prepared.map(item=>({prompt:item.prompt,path:item.path})));
     const submittedAt=new Date().toISOString();
     const {error:saveError}=await supabase.from("inspections").insert({
       submitted_at:submittedAt,
