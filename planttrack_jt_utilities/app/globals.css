@@ -827,3 +827,22 @@ tbody tr:hover{background:#fff5f6}
  .admin-plant-check-toggle{display:none!important}
  .admin-plant-check-actions{width:auto}
 }
+
+/* Keep the office sidebar usable on shorter laptop screens. Scroll it separately
+   from the page so the final navigation items and account footer remain reachable. */
+.shell.office-shell .sidebar{
+  height:100vh;
+  height:100dvh;
+  max-height:100dvh;
+  overflow-y:auto;
+  overflow-x:hidden;
+  overscroll-behavior-y:contain;
+  scrollbar-width:thin;
+  scrollbar-color:#747a84 transparent;
+  padding-bottom:24px;
+  -webkit-overflow-scrolling:touch;
+}
+.shell.office-shell .sidebar .brand,
+.shell.office-shell .sidebar .nav-item,
+.shell.office-shell .sidebar .sidebar-bottom{flex-shrink:0}
+.shell.office-shell .sidebar:focus-within{scroll-behavior:smooth}
