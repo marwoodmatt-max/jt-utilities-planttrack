@@ -312,26 +312,47 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
       comments:combinedComments||null,meter_reading:Number(hours),submitted_by:data.user.id,
       status:defects.length?"defect_reported":"submitted"
     });
-    if(saveError){await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));setError("Unable to save inspection: "+saveError.message);}
-    else{
-      let warning="";
+    if(saveError){
+      await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));
+      setError("Unable to save inspection: "+saveError.message);
+      setSaving(false);return;
+    }
+    // The signed inspection and all photographic evidence are already durable in
+    // Supabase. Release the operator immediately; PDF filing is not a second Save.
+    const success=defects.length
+      ?"Inspection saved with "+defects.length+" defect(s). STOP: isolate unsafe equipment and notify the workshop. PDF filing automatically."
+      :"Inspection saved successfully with all three photos. PDF filing automatically.";
+    setMessage(success);
+    setSaving(false);
+    setMobileStep(0);setAnswers({});setDefectDetails({});setDefectPhotos({});setComments("");
+    setConfirmed(false);clearSignature();setHours("");setAssetId("");setProjectId("");
+    setHiredPlant("");setHiredReference("");setPhotos({});setRandomPhotoQuestions([]);setSite("");
+    void load();
+    // Complete PDF filing while this screen remains open. Admin's existing
+    // automatic recovery handles an interrupted session (e.g. app closed).
+    const localPhotos=new Map(prepared.map(item=>[item.path,item.file]));
+    void (async()=>{
       try{
         const report=await generateEvidenceReport({
           asset_id:assetId||null,hired_plant_name:hiredPlant||null,submitted_at:submittedAt,meter_reading:Number(hours),
           result:defects.length?"fail":"pass",
-          answers:{...answers,_operator:operator.trim(),_location:site.trim(),_signature:signature,_defect_details:Object.fromEntries(defects.map(key=>[key,defectDetails[key].trim()])),_photo_evidence:evidence},
+          answers:{...answers,_operator:operator.trim(),_location:site.trim(),_signature:signature,
+            _defect_details:Object.fromEntries(defects.map(key=>[key,defectDetails[key].trim()])),
+            _photo_evidence:evidence},
           comments:combinedComments
-        });
-        const path=data.user.id+"/"+inspectionId+".pdf";
-        const uploaded=await supabase.storage.from("plant-inspection-reports").upload(path,report,{contentType:"application/pdf",upsert:false});
+        },localPhotos);
+        const path=data.user!.id+"/"+inspectionId+".pdf";
+        const uploaded=await supabase.storage.from("plant-inspection-reports")
+          .upload(path,report,{contentType:"application/pdf",upsert:false});
         if(uploaded.error)throw uploaded.error;
         const linked=await supabase.from("inspections").update({report_path:path}).eq("id",inspectionId);
         if(linked.error)throw linked.error;
-      }catch(err){warning=" PDF filing is pending automatic retry: "+(err instanceof Error?err.message:String(err))+"."; }
-      setMessage((defects.length?"Inspection saved with "+defects.length+" defect(s) and workshop descriptions. STOP: lock/tag out critical faults immediately. A workshop job card has been raised for admin review.":"Inspection saved successfully. PDF and three photographs are filed against the asset.")+warning);
-      setMobileStep(0);setAnswers({});setDefectDetails({});setDefectPhotos({});setComments("");setConfirmed(false);clearSignature();setHours("");setAssetId("");setProjectId("");setHiredPlant("");setHiredReference("");setPhotos({});setRandomPhotoQuestions([]);setSite("");await load();
-    }
-    setSaving(false);
+        setMessage(success.replace("PDF filing automatically.","PDF filed automatically."));
+        void load();
+      }catch(err){
+        setMessage(success+" PDF still pending; the admin page will automatically retry filing.");
+      }
+    })();
   }
   async function download(row:InspectionRow){
     setError("");
