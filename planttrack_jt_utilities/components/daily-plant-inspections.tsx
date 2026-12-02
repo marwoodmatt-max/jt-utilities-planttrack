@@ -87,6 +87,7 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
   const drawingRef=useRef(false);
   const [saving,setSaving]=useState(false);
   const [filing,setFiling]=useState<string|null>(null);
+  const [filingIssues,setFilingIssues]=useState<Record<string,string>>({});
   const autoFileAttempted=useRef<Set<string>>(new Set());
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState("");
@@ -235,9 +236,13 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
       if(uploaded.error&&!/already exists|duplicate/i.test(uploaded.error.message))throw uploaded.error;
       const linked=await supabase.from("inspections").update({report_path:path}).eq("id",row.id);
       if(linked.error)throw linked.error;
+      setFilingIssues(old=>{const next={...old};delete next[row.id];return next;});
       setMessage("Inspection report filed in the asset folder.");await load();
-    }catch(err){setError("Could not file inspection report: "+(err instanceof Error?err.message:String(err)));}
-    finally{setFiling(null);}
+    }catch(err){
+      const reason=err instanceof Error?err.message:String(err);
+      setFilingIssues(old=>({...old,[row.id]:reason}));
+      setError("Automatic PDF filing failed for an inspection: "+reason);
+    }finally{setFiling(null);}
   }
   // Recover previously submitted inspections whose automatic PDF upload was interrupted.
   // Attempt each missing report only once per page visit to avoid retry loops.
@@ -469,7 +474,9 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     </div>
     <div style={{marginTop:isAdmin?14:26}}>
       <div className="panel-head"><div><h3>Completed inspection reports</h3><p>Saved against each asset · Download the three-page PDF</p></div><select aria-label="Filter inspection history by asset" value={filter} onChange={e=>setFilter(e.target.value)}><option value="">All assets</option>{assets.map(a=><option key={a.id} value={a.id}>{a.asset_code}</option>)}</select></div>
-      {loading?<p>Loading inspections…</p>:filtered.length===0?<p className="muted">No daily pre-start inspections recorded yet.</p>:<div className="table-wrap"><table><thead><tr><th>Project</th><th>Asset</th><th>Date / time</th><th>Operator</th><th>Result</th><th>Report</th></tr></thead><tbody>{filtered.map(r=><tr key={r.id}><td>{projects.find(p=>p.id===r.project_id)?.project_name||r.answers?._project_name||"Not recorded"}</td><td>{r.asset_id?assetMap.get(r.asset_id)?.asset_code||"Asset":r.hired_plant_name||"Hired plant"}</td><td>{showDate(r.submitted_at)}</td><td>{r.answers?._operator||"Not recorded"}</td><td><span className={"tag "+(r.result==="fail"?"red":"green")}>{r.result==="fail"?"Defects flagged":"Complete"}</span></td><td><button className="secondary" type="button" onClick={()=>void download(r)}>Download PDF</button> {!r.report_path&&<small style={{color:"#946018",fontWeight:700}}>{filing===r.id?"Filing automatically…":"PDF filing pending"}</small>} <button type="button" className="secondary" onClick={()=>setExpanded(expanded===r.id?null:r.id)}>Details</button> {(r.answers?._photo_evidence as unknown as Evidence[]|undefined)?.length?<button type="button" className="secondary" onClick={()=>void showPhotos(r)}>View photos</button>:null}</td></tr>)}</tbody></table>
+      {loading?<p>Loading inspections…</p>:filtered.length===0?<p className="muted">No daily pre-start inspections recorded yet.</p>:<div className="table-wrap"><table><thead><tr><th>Project</th><th>Asset</th><th>Date / time</th><th>Operator</th><th>Result</th><th>Report</th></tr></thead><tbody>{filtered.map(r=><tr key={r.id}><td>{projects.find(p=>p.id===r.project_id)?.project_name||r.answers?._project_name||"Not recorded"}</td><td>{r.asset_id?assetMap.get(r.asset_id)?.asset_code||"Asset":r.hired_plant_name||"Hired plant"}</td><td>{showDate(r.submitted_at)}</td><td>{r.answers?._operator||"Not recorded"}</td><td><span className={"tag "+(r.result==="fail"?"red":"green")}>{r.result==="fail"?"Defects flagged":"Complete"}</span></td><td><button className="secondary" type="button" onClick={()=>void download(r)}>Download PDF</button> {!r.report_path&&<small role="status" title={filingIssues[r.id]||"PDF not yet filed"} style={{color:filingIssues[r.id]?"#b42318":"#946018",fontWeight:700}}>
+        {filing===r.id?"Filing automatically…":filingIssues[r.id]?"PDF needs attention":"PDF filing pending"}
+       </small>} <button type="button" className="secondary" onClick={()=>setExpanded(expanded===r.id?null:r.id)}>Details</button> {(r.answers?._photo_evidence as unknown as Evidence[]|undefined)?.length?<button type="button" className="secondary" onClick={()=>void showPhotos(r)}>View photos</button>:null}</td></tr>)}</tbody></table>
       {showingPhotoId&&<div style={{padding:14,borderTop:"1px solid #ddd"}}><div style={{display:"flex",justifyContent:"space-between",gap:8}}><strong>Photo evidence</strong><button className="secondary" type="button" onClick={()=>{setShowingPhotoId(null);setPhotoLinks([]);}}>Close</button></div>{photoLinks.map((p,i)=><div key={i} style={{marginTop:13}}><p><strong>{p.prompt}</strong></p><a href={p.url} target="_blank" rel="noreferrer"><img src={p.url} alt={p.prompt} style={{maxWidth:340,width:"100%",height:"auto",border:"1px solid #ddd"}}/></a></div>)}</div>}
       {expanded&&records.find(r=>r.id===expanded)&&<div style={{padding:15,borderTop:"1px solid #ddd"}}>{(()=>{const r=records.find(row=>row.id===expanded)!;return <><strong>Inspection responses</strong><p style={{whiteSpace:"pre-wrap"}}>{r.comments||"No comments"}</p>{dailyPlantChecks.map(k=><div key={k} style={{display:"flex",justifyContent:"space-between",gap:12,borderBottom:"1px solid #eee",padding:"5px 0"}}><span>{k}</span><strong>{r.answers?.[k]||"—"}</strong></div>)}</>})()}</div>}</div>}
     </div>
