@@ -169,7 +169,7 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
 
   // Convert large iPhone/Android camera photographs to upload-friendly JPEGs.
   // If a browser cannot decode an image, retain the original rather than losing evidence.
-  async function prepareInspectionPhoto(file:File):Promise<Blob>{
+  async function prepareInspectionPhoto(file:Blob):Promise<Blob>{
     if(file.size<=850*1024&&file.type!=="image/webp")return file;
     try{
       const bitmap=await createImageBitmap(file);
@@ -201,6 +201,7 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
         if(error||!data)throw new Error("Photo evidence unavailable: "+(error?.message||entry.prompt));
         photo=data;
       }
+      photo=await prepareInspectionPhoto(photo);
       const mime=photo.type||"image/jpeg";
       let bytes:Uint8Array;
       if(mime==="image/webp"){
@@ -231,7 +232,7 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
       const {data:{user}}=await supabase.auth.getUser();if(!user)throw new Error("Session expired");
       const path=user.id+"/"+row.id+".pdf";
       const uploaded=await supabase.storage.from("plant-inspection-reports").upload(path,blob,{contentType:"application/pdf",upsert:false});
-      if(uploaded.error)throw uploaded.error;
+      if(uploaded.error&&!/already exists|duplicate/i.test(uploaded.error.message))throw uploaded.error;
       const linked=await supabase.from("inspections").update({report_path:path}).eq("id",row.id);
       if(linked.error)throw linked.error;
       setMessage("Inspection report filed in the asset folder.");await load();
@@ -344,7 +345,7 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
         const path=data.user!.id+"/"+inspectionId+".pdf";
         const uploaded=await supabase.storage.from("plant-inspection-reports")
           .upload(path,report,{contentType:"application/pdf",upsert:false});
-        if(uploaded.error)throw uploaded.error;
+        if(uploaded.error&&!/already exists|duplicate/i.test(uploaded.error.message))throw uploaded.error;
         const linked=await supabase.from("inspections").update({report_path:path}).eq("id",inspectionId);
         if(linked.error)throw linked.error;
         setMessage(success.replace("PDF filing automatically.","PDF filed automatically."));
