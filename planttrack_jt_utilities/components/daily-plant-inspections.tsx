@@ -231,7 +231,8 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     try{
       const blob=await generateEvidenceReport(row);
       const {data:{user}}=await supabase.auth.getUser();if(!user)throw new Error("Session expired");
-      const path=user.id+"/"+row.id+".pdf";
+      // Admin recovery has its own permitted storage prefix; operators use their own folder.
+      const path=(isAdmin?"backfill":user.id)+"/"+row.id+".pdf";
       const uploaded=await supabase.storage.from("plant-inspection-reports").upload(path,blob,{contentType:"application/pdf",upsert:false});
       if(uploaded.error&&!/already exists|duplicate/i.test(uploaded.error.message))throw uploaded.error;
       const linked=await supabase.from("inspections").update({report_path:path}).eq("id",row.id);
