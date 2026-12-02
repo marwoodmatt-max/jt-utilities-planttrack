@@ -87,6 +87,7 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
   const drawingRef=useRef(false);
   const [saving,setSaving]=useState(false);
   const [filing,setFiling]=useState<string|null>(null);
+  const [filingIssues,setFilingIssues]=useState<Record<string,string>>({});
   const autoFileAttempted=useRef<Set<string>>(new Set());
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState("");
@@ -167,25 +168,55 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     setDefectPhotos(old=>({...old,[key]:file}));
   }
 
-  async function generateEvidenceReport(row:{asset_id:string|null;hired_plant_name:string|null;submitted_at:string;meter_reading:number|null;result:string;answers:Record<string,unknown>;comments:string|null}){
+  // Convert large iPhone/Android camera photographs to upload-friendly JPEGs.
+  // If a browser cannot decode an image, retain the original rather than losing evidence.
+  async function prepareInspectionPhoto(file:Blob):Promise<Blob>{
+    if(file.size<=850*1024&&file.type!=="image/webp")return file;
+    try{
+      const bitmap=await createImageBitmap(file);
+      const scale=Math.min(1,1920/Math.max(bitmap.width,bitmap.height));
+      const canvas=document.createElement("canvas");
+      canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+      canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+      const context=canvas.getContext("2d");
+      if(!context){bitmap.close();return file;}
+      context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+      bitmap.close();
+      const jpeg:Blob=await new Promise((resolve,reject)=>canvas.toBlob(
+        blob=>blob?resolve(blob):reject(new Error("Image processing failed")),
+        "image/jpeg",0.82
+      ));
+      return jpeg.size<file.size?jpeg:file;
+    }catch{return file;}
+  }
+
+  async function generateEvidenceReport(row:{asset_id:string|null;hired_plant_name:string|null;submitted_at:string;meter_reading:number|null;result:string;answers:Record<string,unknown>;comments:string|null},localPhotos?:Map<string,Blob>){
     const asset=row.asset_id?assetMap.get(row.asset_id):undefined;
     const evidence=(row.answers?._photo_evidence as unknown as Evidence[]|undefined)||[];
-    const attachments:{prompt:string;bytes:Uint8Array;mimeType:string}[]=[];
-    for(const entry of evidence){
-      const {data,error}=await supabase.storage.from("plant-inspection-photos").download(entry.path);
-      if(error||!data)throw new Error("Photo evidence unavailable: "+(error?.message||entry.prompt));
-      const mime=data.type||"image/jpeg";
+    const attachments=await Promise.all(evidence.map(async entry=>{
+      const local=localPhotos?.get(entry.path);
+      let photo:Blob;
+      if(local)photo=local;
+      else{
+        const {data,error}=await supabase.storage.from("plant-inspection-photos").download(entry.path);
+        if(error||!data)throw new Error("Photo evidence unavailable: "+(error?.message||entry.prompt));
+        photo=data;
+      }
+      photo=await prepareInspectionPhoto(photo);
+      const mime=photo.type||"image/jpeg";
       let bytes:Uint8Array;
       if(mime==="image/webp"){
-        const bitmap=await createImageBitmap(data);
+        const bitmap=await createImageBitmap(photo);
         const canvas=document.createElement("canvas");canvas.width=bitmap.width;canvas.height=bitmap.height;
-        const ctx=canvas.getContext("2d");if(!ctx)throw new Error("Cannot process WebP photo");
+        const ctx=canvas.getContext("2d");if(!ctx){bitmap.close();throw new Error("Cannot process WebP photo");}
         ctx.drawImage(bitmap,0,0);bitmap.close();
-        const jpeg:Blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error("Cannot convert camera photo")),"image/jpeg",0.84));
+        const jpeg:Blob=await new Promise((resolve,reject)=>canvas.toBlob(
+          b=>b?resolve(b):reject(new Error("Cannot convert camera photo")),"image/jpeg",0.84
+        ));
         bytes=new Uint8Array(await jpeg.arrayBuffer());
-      }else bytes=new Uint8Array(await data.arrayBuffer());
-      attachments.push({prompt:entry.prompt,bytes,mimeType:mime==="image/png"?"image/png":"image/jpeg"});
-    }
+      }else bytes=new Uint8Array(await photo.arrayBuffer());
+      return {prompt:entry.prompt,bytes,mimeType:mime==="image/png"?"image/png":"image/jpeg"};
+    }));
     return generateDailyInspectionPdf({
       assetName:asset?[asset.asset_code,asset.description,asset.serial_number].filter(Boolean).join(" - "):row.hired_plant_name||"Hired plant",
       operator:String(row.answers?._operator||"Operator"),
@@ -200,14 +231,19 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     try{
       const blob=await generateEvidenceReport(row);
       const {data:{user}}=await supabase.auth.getUser();if(!user)throw new Error("Session expired");
-      const path=user.id+"/"+row.id+".pdf";
+      // Admin recovery has its own permitted storage prefix; operators use their own folder.
+      const path=(isAdmin?"backfill":user.id)+"/"+row.id+".pdf";
       const uploaded=await supabase.storage.from("plant-inspection-reports").upload(path,blob,{contentType:"application/pdf",upsert:false});
-      if(uploaded.error)throw uploaded.error;
+      if(uploaded.error&&!/already exists|duplicate/i.test(uploaded.error.message))throw uploaded.error;
       const linked=await supabase.from("inspections").update({report_path:path}).eq("id",row.id);
       if(linked.error)throw linked.error;
+      setFilingIssues(old=>{const next={...old};delete next[row.id];return next;});
       setMessage("Inspection report filed in the asset folder.");await load();
-    }catch(err){setError("Could not file inspection report: "+(err instanceof Error?err.message:String(err)));}
-    finally{setFiling(null);}
+    }catch(err){
+      const reason=err instanceof Error?err.message:String(err);
+      setFilingIssues(old=>({...old,[row.id]:reason}));
+      setError("Automatic PDF filing failed for an inspection: "+reason);
+    }finally{setFiling(null);}
   }
   // Recover previously submitted inspections whose automatic PDF upload was interrupted.
   // Attempt each missing report only once per page visit to avoid retry loops.
@@ -235,28 +271,44 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     if(userError||!data.user){setError("Session expired. Please sign in again.");setSaving(false);return;}
     const inspectionId=crypto.randomUUID();
     const evidence:Evidence[]=[];
-    for(let i=0;i<randomPhotoQuestions.length;i++){
-      const prompt=randomPhotoQuestions[i],file=photos[prompt];
-      const ext=file.type==="image/png"?"png":file.type==="image/webp"?"webp":"jpg";
-      const path=data.user.id+"/"+inspectionId+"/"+(i+1)+"."+ext;
-      const {error:photoError}=await supabase.storage.from("plant-inspection-photos").upload(path,file,{upsert:false,contentType:file.type});
-      if(photoError){if(evidence.length)await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));setError("Mandatory photos could not be saved: "+photoError.message);setSaving(false);return;}
-      evidence.push({prompt,path});
+    const photoSources=[
+      ...randomPhotoQuestions.map((prompt,i)=>({prompt,file:photos[prompt],filename:String(i+1)})),
+      ...defects.flatMap((key,i)=>defectPhotos[key]?[{prompt:"Defect: "+key,file:defectPhotos[key],filename:"defect-"+(i+1)}]:[])
+    ];
+    // Resize mobile camera images before upload, without reducing the three required
+    // photographic views. Upload up to three at once instead of serial requests.
+    let prepared:{prompt:string;path:string;file:Blob}[];
+    try{
+      prepared=await Promise.all(photoSources.map(async source=>{
+        const compressed=await prepareInspectionPhoto(source.file);
+        const ext=compressed.type==="image/png"?"png":compressed.type==="image/webp"?"webp":"jpg";
+        return {prompt:source.prompt,path:data.user!.id+"/"+inspectionId+"/"+source.filename+"."+ext,file:compressed};
+      }));
+    }catch(err){
+      setError("Could not prepare inspection photographs: "+(err instanceof Error?err.message:String(err)));
+      setSaving(false);return;
     }
-    for(const [i,key] of defects.entries()){
-      const file=defectPhotos[key];
-      if(!file)continue;
-      const ext=file.type==="image/png"?"png":file.type==="image/webp"?"webp":"jpg";
-      const path=data.user.id+"/"+inspectionId+"/defect-"+(i+1)+"."+ext;
-      const {error:photoError}=await supabase.storage.from("plant-inspection-photos")
-        .upload(path,file,{upsert:false,contentType:file.type});
-      if(photoError){
-        await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));
-        setError("Defect photo could not be saved: "+photoError.message);
-        setSaving(false);return;
+    const uploadedPaths:string[]=[];
+    const failures:string[]=[];
+    for(let offset=0;offset<prepared.length;offset+=3){
+      const batch=prepared.slice(offset,offset+3);
+      const results=await Promise.all(batch.map(async item=>{
+        const {error}=await supabase.storage.from("plant-inspection-photos")
+          .upload(item.path,item.file,{upsert:false,contentType:item.file.type});
+        return {item,error};
+      }));
+      for(const result of results){
+        if(result.error)failures.push(result.item.prompt+": "+result.error.message);
+        else uploadedPaths.push(result.item.path);
       }
-      evidence.push({prompt:"Defect: "+key,path});
+      if(failures.length)break;
     }
+    if(failures.length){
+      if(uploadedPaths.length)await supabase.storage.from("plant-inspection-photos").remove(uploadedPaths);
+      setError("Inspection photographs could not upload: "+failures.join("; ")+". Check your connection and try again.");
+      setSaving(false);return;
+    }
+    evidence.push(...prepared.map(item=>({prompt:item.prompt,path:item.path})));
     const submittedAt=new Date().toISOString();
     const {error:saveError}=await supabase.from("inspections").insert({
       submitted_at:submittedAt,
@@ -267,26 +319,47 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
       comments:combinedComments||null,meter_reading:Number(hours),submitted_by:data.user.id,
       status:defects.length?"defect_reported":"submitted"
     });
-    if(saveError){await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));setError("Unable to save inspection: "+saveError.message);}
-    else{
-      let warning="";
+    if(saveError){
+      await supabase.storage.from("plant-inspection-photos").remove(evidence.map(x=>x.path));
+      setError("Unable to save inspection: "+saveError.message);
+      setSaving(false);return;
+    }
+    // The signed inspection and all photographic evidence are already durable in
+    // Supabase. Release the operator immediately; PDF filing is not a second Save.
+    const success=defects.length
+      ?"Inspection saved with "+defects.length+" defect(s). STOP: isolate unsafe equipment and notify the workshop. PDF filing automatically."
+      :"Inspection saved successfully with all three photos. PDF filing automatically.";
+    setMessage(success);
+    setSaving(false);
+    setMobileStep(0);setAnswers({});setDefectDetails({});setDefectPhotos({});setComments("");
+    setConfirmed(false);clearSignature();setHours("");setAssetId("");setProjectId("");
+    setHiredPlant("");setHiredReference("");setPhotos({});setRandomPhotoQuestions([]);setSite("");
+    void load();
+    // Complete PDF filing while this screen remains open. Admin's existing
+    // automatic recovery handles an interrupted session (e.g. app closed).
+    const localPhotos=new Map(prepared.map(item=>[item.path,item.file]));
+    void (async()=>{
       try{
         const report=await generateEvidenceReport({
           asset_id:assetId||null,hired_plant_name:hiredPlant||null,submitted_at:submittedAt,meter_reading:Number(hours),
           result:defects.length?"fail":"pass",
-          answers:{...answers,_operator:operator.trim(),_location:site.trim(),_signature:signature,_defect_details:Object.fromEntries(defects.map(key=>[key,defectDetails[key].trim()])),_photo_evidence:evidence},
+          answers:{...answers,_operator:operator.trim(),_location:site.trim(),_signature:signature,
+            _defect_details:Object.fromEntries(defects.map(key=>[key,defectDetails[key].trim()])),
+            _photo_evidence:evidence},
           comments:combinedComments
-        });
-        const path=data.user.id+"/"+inspectionId+".pdf";
-        const uploaded=await supabase.storage.from("plant-inspection-reports").upload(path,report,{contentType:"application/pdf",upsert:false});
-        if(uploaded.error)throw uploaded.error;
+        },localPhotos);
+        const path=data.user!.id+"/"+inspectionId+".pdf";
+        const uploaded=await supabase.storage.from("plant-inspection-reports")
+          .upload(path,report,{contentType:"application/pdf",upsert:false});
+        if(uploaded.error&&!/already exists|duplicate/i.test(uploaded.error.message))throw uploaded.error;
         const linked=await supabase.from("inspections").update({report_path:path}).eq("id",inspectionId);
         if(linked.error)throw linked.error;
-      }catch(err){warning=" PDF filing is pending automatic retry: "+(err instanceof Error?err.message:String(err))+"."; }
-      setMessage((defects.length?"Inspection saved with "+defects.length+" defect(s) and workshop descriptions. STOP: lock/tag out critical faults immediately. A workshop job card has been raised for admin review.":"Inspection saved successfully. PDF and three photographs are filed against the asset.")+warning);
-      setMobileStep(0);setAnswers({});setDefectDetails({});setDefectPhotos({});setComments("");setConfirmed(false);clearSignature();setHours("");setAssetId("");setProjectId("");setHiredPlant("");setHiredReference("");setPhotos({});setRandomPhotoQuestions([]);setSite("");await load();
-    }
-    setSaving(false);
+        setMessage(success.replace("PDF filing automatically.","PDF filed automatically."));
+        void load();
+      }catch(err){
+        setMessage(success+" PDF still pending; the admin page will automatically retry filing.");
+      }
+    })();
   }
   async function download(row:InspectionRow){
     setError("");
@@ -402,7 +475,9 @@ export default function DailyPlantInspections({supabase,isAdmin=false}:{supabase
     </div>
     <div style={{marginTop:isAdmin?14:26}}>
       <div className="panel-head"><div><h3>Completed inspection reports</h3><p>Saved against each asset · Download the three-page PDF</p></div><select aria-label="Filter inspection history by asset" value={filter} onChange={e=>setFilter(e.target.value)}><option value="">All assets</option>{assets.map(a=><option key={a.id} value={a.id}>{a.asset_code}</option>)}</select></div>
-      {loading?<p>Loading inspections…</p>:filtered.length===0?<p className="muted">No daily pre-start inspections recorded yet.</p>:<div className="table-wrap"><table><thead><tr><th>Project</th><th>Asset</th><th>Date / time</th><th>Operator</th><th>Result</th><th>Report</th></tr></thead><tbody>{filtered.map(r=><tr key={r.id}><td>{projects.find(p=>p.id===r.project_id)?.project_name||r.answers?._project_name||"Not recorded"}</td><td>{r.asset_id?assetMap.get(r.asset_id)?.asset_code||"Asset":r.hired_plant_name||"Hired plant"}</td><td>{showDate(r.submitted_at)}</td><td>{r.answers?._operator||"Not recorded"}</td><td><span className={"tag "+(r.result==="fail"?"red":"green")}>{r.result==="fail"?"Defects flagged":"Complete"}</span></td><td><button className="secondary" type="button" onClick={()=>void download(r)}>Download PDF</button> {!r.report_path&&<small style={{color:"#946018",fontWeight:700}}>{filing===r.id?"Filing automatically…":"PDF filing pending"}</small>} <button type="button" className="secondary" onClick={()=>setExpanded(expanded===r.id?null:r.id)}>Details</button> {(r.answers?._photo_evidence as unknown as Evidence[]|undefined)?.length?<button type="button" className="secondary" onClick={()=>void showPhotos(r)}>View photos</button>:null}</td></tr>)}</tbody></table>
+      {loading?<p>Loading inspections…</p>:filtered.length===0?<p className="muted">No daily pre-start inspections recorded yet.</p>:<div className="table-wrap"><table><thead><tr><th>Project</th><th>Asset</th><th>Date / time</th><th>Operator</th><th>Result</th><th>Report</th></tr></thead><tbody>{filtered.map(r=><tr key={r.id}><td>{projects.find(p=>p.id===r.project_id)?.project_name||r.answers?._project_name||"Not recorded"}</td><td>{r.asset_id?assetMap.get(r.asset_id)?.asset_code||"Asset":r.hired_plant_name||"Hired plant"}</td><td>{showDate(r.submitted_at)}</td><td>{r.answers?._operator||"Not recorded"}</td><td><span className={"tag "+(r.result==="fail"?"red":"green")}>{r.result==="fail"?"Defects flagged":"Complete"}</span></td><td><button className="secondary" type="button" onClick={()=>void download(r)}>Download PDF</button> {!r.report_path&&<small role="status" title={filingIssues[r.id]||"PDF not yet filed"} style={{color:filingIssues[r.id]?"#b42318":"#946018",fontWeight:700}}>
+        {filing===r.id?"Filing automatically…":filingIssues[r.id]?"PDF needs attention":"PDF filing pending"}
+       </small>} <button type="button" className="secondary" onClick={()=>setExpanded(expanded===r.id?null:r.id)}>Details</button> {(r.answers?._photo_evidence as unknown as Evidence[]|undefined)?.length?<button type="button" className="secondary" onClick={()=>void showPhotos(r)}>View photos</button>:null}</td></tr>)}</tbody></table>
       {showingPhotoId&&<div style={{padding:14,borderTop:"1px solid #ddd"}}><div style={{display:"flex",justifyContent:"space-between",gap:8}}><strong>Photo evidence</strong><button className="secondary" type="button" onClick={()=>{setShowingPhotoId(null);setPhotoLinks([]);}}>Close</button></div>{photoLinks.map((p,i)=><div key={i} style={{marginTop:13}}><p><strong>{p.prompt}</strong></p><a href={p.url} target="_blank" rel="noreferrer"><img src={p.url} alt={p.prompt} style={{maxWidth:340,width:"100%",height:"auto",border:"1px solid #ddd"}}/></a></div>)}</div>}
       {expanded&&records.find(r=>r.id===expanded)&&<div style={{padding:15,borderTop:"1px solid #ddd"}}>{(()=>{const r=records.find(row=>row.id===expanded)!;return <><strong>Inspection responses</strong><p style={{whiteSpace:"pre-wrap"}}>{r.comments||"No comments"}</p>{dailyPlantChecks.map(k=><div key={k} style={{display:"flex",justifyContent:"space-between",gap:12,borderBottom:"1px solid #eee",padding:"5px 0"}}><span>{k}</span><strong>{r.answers?.[k]||"—"}</strong></div>)}</>})()}</div>}</div>}
     </div>
